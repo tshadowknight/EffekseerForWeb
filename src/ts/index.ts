@@ -118,6 +118,7 @@ export interface NativeModule {
   resourcesMap?: Record<string, ArrayBuffer>;
   _loadBinary?: (path: string, isRequired: number) => ArrayBuffer | null;
   _loadImage?: (path: string) => TexImageSource | null;
+  _getImageId?: (path: string) => number;
   _isPowerOfTwo?: (image: { width: number; height: number }) => boolean;
   preinitializedWebGPUDevice?: GPUDevice;
   effekseerLastWebGPUError?: string;
@@ -561,7 +562,7 @@ function addPackageResource(resources: Map<string, ArrayBuffer>, path: string, b
 async function decodeImageFromBlob(blob: Blob): Promise<TexImageSource> {
   if (typeof createImageBitmap === "function") {
     try {
-      return await createImageBitmap(blob);
+      return await createImageBitmap(blob, { premultiplyAlpha: "none", colorSpaceConversion: "none" });
     } catch {
       // Fall through to HTMLImageElement for browsers that expose ImageBitmap but reject this input.
     }
@@ -601,6 +602,7 @@ class EffekseerRuntime {
   imageCrossOrigin = "";
   audioContext: AudioContext | null = null;
   loadingEffect: EffekseerEffect | null = null;
+  private readonly imageIds = new Map<string, number>();
 
   private constructor(backend: BackendType, module: NativeModule) {
     this.backend = backend;
@@ -611,6 +613,19 @@ class EffekseerRuntime {
     module._isPowerOfTwo = (image) => image.width > 0 && image.height > 0 && (image.width & (image.width - 1)) === 0 && (image.height & (image.height - 1)) === 0;
     module._loadBinary = (path, isRequired) => this.loadingEffect?.requestBinary(path, isRequired !== 0) ?? null;
     module._loadImage = (path) => this.loadingEffect?.requestImage(path) ?? null;
+    module._getImageId = (path) => this.getImageId(this.loadingEffect?.getSharedImageKey(path));
+  }
+
+  private getImageId(key: string | null | undefined): number {
+    if (!key) {
+      return 0;
+    }
+    let id = this.imageIds.get(key);
+    if (id === undefined) {
+      id = this.imageIds.size + 1;
+      this.imageIds.set(key, id);
+    }
+    return id;
   }
 
   static async create(options: RuntimeOptions): Promise<EffekseerRuntime> {
@@ -1363,6 +1378,7 @@ export class EffekseerEffect {
   mainBuffer: ArrayBuffer | null = null;
   private resources = new Map<string, EffectResource>();
   private pending: Promise<void>[] = [];
+  private decodedImages: ImageBitmap[] = [];
 
   constructor(context: BaseEffekseerContext, options: EffectLoadOptions = {}, packageResources = new Map<string, ArrayBuffer>()) {
     this.context = context;
@@ -1392,6 +1408,7 @@ export class EffekseerEffect {
         throw new EffectLoadError("Native effect creation failed.");
       }
       if (this.pending.length === 0) {
+        this.releaseLoadingResources();
         this.isLoaded = true;
         return;
       }
@@ -1399,6 +1416,24 @@ export class EffekseerEffect {
     }
 
     throw new EffectLoadError("Effect resource dependency resolution did not converge.");
+  }
+
+  private async decodeImage(blob: Blob): Promise<TexImageSource> {
+    const image = await decodeImageFromBlob(blob);
+    if (typeof ImageBitmap !== "undefined" && image instanceof ImageBitmap) {
+      this.decodedImages.push(image);
+    }
+    return image;
+  }
+
+  // The native side has its own copies now, large bitmaps should not wait for garbage collection.
+  private releaseLoadingResources(): void {
+    for (const image of this.decodedImages) {
+      image.close();
+    }
+    this.decodedImages = [];
+    this.resources.clear();
+    this.mainBuffer = null;
   }
 
   requestBinary(path: string, required: boolean): ArrayBuffer | null {
@@ -1452,6 +1487,11 @@ export class EffekseerEffect {
     }
   }
 
+  // Paths inside packages are only unique within their own package.
+  getSharedImageKey(path: string): string | null {
+    return this.packageResources.size === 0 ? this.resolveUrl(normalizeResourcePath(path)) : null;
+  }
+
   private resolveUrl(path: string): string {
     const url = normalizeResourcePath(this.baseDir + path);
     return this.options.redirect ? this.options.redirect(url) : url;
@@ -1489,7 +1529,7 @@ export class EffekseerEffect {
     for (const candidate of resourcePathCandidates(path, this.baseDir)) {
       const packaged = this.packageResources.get(candidate);
       if (packaged) {
-        return decodeImageFromBlob(new Blob([packaged]));
+        return this.decodeImage(new Blob([packaged]));
       }
     }
 
@@ -1504,10 +1544,10 @@ export class EffekseerEffect {
       });
 
     if (loaded instanceof Blob) {
-      return decodeImageFromBlob(loaded);
+      return this.decodeImage(loaded);
     }
     if (loaded instanceof ArrayBuffer) {
-      return decodeImageFromBlob(new Blob([loaded]));
+      return this.decodeImage(new Blob([loaded]));
     }
     return loaded;
   }

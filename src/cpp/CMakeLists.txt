@@ -4,6 +4,11 @@ project(effekseer_for_web)
 set(EFK_WEB_BACKEND "webgl" CACHE STRING "Backend to build: webgl or webgpu")
 set_property(CACHE EFK_WEB_BACKEND PROPERTY STRINGS webgl webgpu)
 
+option(EFK_WEB_SIMD "Compile with WebAssembly SIMD" ON)
+# Asyncify instruments nearly every function, which slows down effect updates considerably.
+# It is only needed by readFrameBuffer(), which does not work while this is OFF.
+option(EFK_WEBGPU_ASYNC_READBACK "Enable Asyncify so WebGPU readFrameBuffer() can wait for the GPU" OFF)
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXECUTABLE_SUFFIX ".js")
@@ -82,12 +87,12 @@ set(PRE_WEBGPU_JS ${PROJECT_SOURCE_DIR}/../js/pre_webgpu.js)
 set(LINK_DEPENDS ${POST_JS})
 
 target_compile_options(${OUTPUT_NAME} PRIVATE
-  -O2
+  -O3
   -Wno-inconsistent-missing-override
 )
 
 target_link_options(${OUTPUT_NAME} PRIVATE
-  -O2
+  -O3
   -sMODULARIZE=1
   -sNO_FILESYSTEM=1
   -sDISABLE_EXCEPTION_CATCHING=1
@@ -99,13 +104,21 @@ target_link_options(${OUTPUT_NAME} PRIVATE
   --post-js=${POST_JS}
 )
 
+if(EFK_WEB_SIMD)
+  target_compile_options(${OUTPUT_NAME} PRIVATE -msimd128 -msse4.1)
+endif()
+
 if(EFK_WEB_BACKEND STREQUAL "webgpu")
   list(APPEND LINK_DEPENDS ${PRE_WEBGPU_JS})
   target_link_options(${OUTPUT_NAME} PRIVATE
     --use-port=emdawnwebgpu
-    -sASYNCIFY=1
     --pre-js=${PRE_WEBGPU_JS}
   )
+  if(EFK_WEBGPU_ASYNC_READBACK)
+    target_link_options(${OUTPUT_NAME} PRIVATE -sASYNCIFY=1)
+  else()
+    target_compile_definitions(${OUTPUT_NAME} PRIVATE LLGI_WEBGPU_NO_BLOCKING_WAIT)
+  endif()
   target_compile_options(${OUTPUT_NAME} PRIVATE --use-port=emdawnwebgpu)
 endif()
 

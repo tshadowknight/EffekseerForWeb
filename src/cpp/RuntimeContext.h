@@ -12,6 +12,7 @@
 #include <memory>
 #include <stdlib.h>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "CustomFile.h"
@@ -38,7 +39,9 @@
 #include <LLGI.Shader.h>
 #include <LLGI.Texture.h>
 #include <WebGPU/LLGI.CompilerWebGPU.h>
+#include <WebGPU/LLGI.GraphicsWebGPU.h>
 #include <WebGPU/LLGI.PlatformWebGPU.h>
+#include <WebGPU/LLGI.TextureWebGPU.h>
 #endif
 
 namespace
@@ -154,6 +157,181 @@ public:
 #endif
 
 #if defined(EFFEKSEER_FOR_WEB_WEBGPU)
+// The browser decodes images asynchronously and copies them on the GPU, so they never pass through the wasm heap.
+class WebGPUTextureLoader : public Effekseer::TextureLoader
+{
+	Effekseer::TextureLoaderRef fallback_;
+	LLGI::Graphics* graphics_ = nullptr;
+	Effekseer::Backend::GraphicsDeviceRef graphicsDevice_;
+
+	struct SharedTexture
+	{
+		std::shared_ptr<LLGI::Texture> texture;
+		int32_t useCount = 0;
+	};
+
+	// Effekseer only caches per manager, this lets all contexts use the same GPU texture.
+	static std::unordered_map<int, SharedTexture>& SharedTextures()
+	{
+		static std::unordered_map<int, SharedTexture> textures;
+		return textures;
+	}
+
+	std::unordered_map<std::u16string, int> loadedImageIds_;
+
+	static void ReleaseShared(int imageId)
+	{
+		auto it = SharedTextures().find(imageId);
+		if (it != SharedTextures().end() && --it->second.useCount <= 0)
+		{
+			SharedTextures().erase(it);
+		}
+	}
+
+	Effekseer::TextureRef Wrap(LLGI::Texture* texture)
+	{
+		auto result = Effekseer::MakeRefPtr<Effekseer::Texture>();
+		result->SetBackend(graphicsDevice_.DownCast<EffekseerRendererLLGI::Backend::GraphicsDevice>()->CreateTexture(texture));
+		return result;
+	}
+
+	static bool IsBrowserImage(const std::u16string& path)
+	{
+		const auto dot = path.find_last_of(u'.');
+		if (dot == std::u16string::npos)
+		{
+			return false;
+		}
+		auto extension = path.substr(dot + 1);
+		std::transform(extension.begin(), extension.end(), extension.begin(), [](char16_t c) -> char16_t
+					   { return c >= u'A' && c <= u'Z' ? static_cast<char16_t>(c - u'A' + u'a') : c; });
+		return extension == u"png" || extension == u"jpg" || extension == u"jpeg" || extension == u"webp";
+	}
+
+public:
+	WebGPUTextureLoader(Effekseer::TextureLoaderRef fallback, LLGI::Graphics* graphics, Effekseer::Backend::GraphicsDeviceRef graphicsDevice)
+		: fallback_(fallback)
+		, graphics_(graphics)
+		, graphicsDevice_(graphicsDevice)
+	{
+	}
+
+	~WebGPUTextureLoader() override
+	{
+		for (const auto& loaded : loadedImageIds_)
+		{
+			ReleaseShared(loaded.second);
+		}
+	}
+
+	void Unload(Effekseer::TextureRef texture) override
+	{
+		auto it = loadedImageIds_.find(std::u16string(texture->GetPath().c_str()));
+		if (it != loadedImageIds_.end())
+		{
+			ReleaseShared(it->second);
+			loadedImageIds_.erase(it);
+		}
+	}
+
+	Effekseer::TextureRef Load(const EFK_CHAR* path, Effekseer::TextureType textureType) override
+	{
+		const auto path16 = std::u16string(path);
+		if (!IsBrowserImage(path16))
+		{
+			return fallback_->Load(path, textureType);
+		}
+
+		// 0 when the image can not be shared
+		const int imageId = EM_ASM_INT({ return Module._getImageId(Module.UTF16ToString($0)); }, path);
+		if (imageId != 0)
+		{
+			auto shared = SharedTextures().find(imageId);
+			if (shared != SharedTextures().end())
+			{
+				if (loadedImageIds_.emplace(path16, imageId).second)
+				{
+					shared->second.useCount++;
+				}
+				return Wrap(shared->second.texture.get());
+			}
+		}
+
+		int32_t width = 0;
+		int32_t height = 0;
+		const int loaded = EM_ASM_INT(
+			{
+				const image = Module._loadImage(Module.UTF16ToString($0));
+				if (image == null) {
+					return 0;
+				}
+				setValue($1, image.width, "i32");
+				setValue($2, image.height, "i32");
+				return 1;
+			},
+			path,
+			&width,
+			&height);
+		if (!loaded || width <= 0 || height <= 0)
+		{
+			return nullptr;
+		}
+
+		LLGI::TextureParameter param;
+		param.Usage = LLGI::TextureUsageType::RenderTarget; // required by copyExternalImageToTexture
+		param.Format = LLGI::TextureFormatType::R8G8B8A8_UNORM;
+		param.Dimension = 2;
+		param.Size = LLGI::Vec3I(width, height, 1);
+		param.SampleCount = 1;
+		param.MipLevelCount = 1;
+		if (Effekseer::TextureLoaderHelper::GetIsMipmapEnabled(path16))
+		{
+			for (auto size = std::max(width, height); size > 1; size >>= 1)
+			{
+				param.MipLevelCount++;
+			}
+		}
+		param.IsMipmapGenerationEnabled = param.MipLevelCount > 1;
+
+		auto texture = LLGI::CreateSharedPtr(graphics_->CreateTexture(param));
+		if (texture == nullptr)
+		{
+			return nullptr;
+		}
+
+		auto textureWebGPU = static_cast<LLGI::TextureWebGPU*>(texture.get());
+		EM_ASM(
+			{
+				const image = Module._loadImage(Module.UTF16ToString($0));
+				Module.preinitializedWebGPUDevice.queue.copyExternalImageToTexture(
+					({source : image}), ({texture : WebGPU.getJsObject($1), premultipliedAlpha : false}), [ image.width, image.height ]);
+			},
+			path,
+			textureWebGPU->GetTexture().Get());
+
+		if (param.IsMipmapGenerationEnabled)
+		{
+			auto device = static_cast<LLGI::GraphicsWebGPU*>(graphics_)->GetDevice();
+			auto encoder = device.CreateCommandEncoder();
+			textureWebGPU->GenerateMipMaps(encoder);
+			auto commandBuffer = encoder.Finish();
+			device.GetQueue().Submit(1, &commandBuffer);
+		}
+
+		if (imageId != 0 && loadedImageIds_.emplace(path16, imageId).second)
+		{
+			SharedTextures()[imageId] = {texture, 1};
+		}
+
+		return Wrap(texture.get());
+	}
+
+	Effekseer::TextureRef Load(const void* data, int32_t size, Effekseer::TextureType textureType, bool isMipMapEnabled) override
+	{
+		return fallback_->Load(data, size, textureType, isMipMapEnabled);
+	}
+};
+
 const char* CopyVS = R"(
 struct VSInput {
     @location(0) position: vec3<f32>,
@@ -262,6 +440,7 @@ public:
 	LLGI::Graphics* webgpuGraphics = nullptr;
 	LLGI::SingleFrameMemoryPool* webgpuMemoryPool = nullptr;
 	std::shared_ptr<LLGI::CommandList> webgpuCommandList = nullptr;
+	std::shared_ptr<LLGI::CommandList> webgpuReusableCommandList;
 	LLGI::RenderPass* webgpuRenderPass = nullptr;
 	LLGI::Texture* webgpuColorBuffer = nullptr;
 	LLGI::Texture* webgpuDepthBuffer = nullptr;
@@ -329,7 +508,8 @@ public:
 #if defined(EFFEKSEER_FOR_WEB_WEBGL)
 		manager->SetTextureLoader(Effekseer::MakeRefPtr<WebGLTextureLoader>(renderer->GetGraphicsDevice().Get()));
 #else
-		manager->SetTextureLoader(renderer->CreateTextureLoader(fileInterface));
+		manager->SetTextureLoader(Effekseer::MakeRefPtr<WebGPUTextureLoader>(
+			renderer->CreateTextureLoader(fileInterface), webgpuGraphics, renderer->GetGraphicsDevice()));
 #endif
 		manager->SetModelLoader(renderer->CreateModelLoader(fileInterface));
 		manager->SetMaterialLoader(renderer->CreateMaterialLoader(fileInterface));
@@ -640,13 +820,25 @@ public:
 	bool AttachWebGPUEffekseerCommandList()
 	{
 		webgpuEffekseerMemoryPool->NewFrame();
-		auto memoryPool = static_cast<EffekseerRendererLLGI::SingleFrameMemoryPool*>(webgpuEffekseerMemoryPool.Get());
-		webgpuEffekseerCommandList = Effekseer::MakeRefPtr<EffekseerRendererLLGI::CommandList>(
-			webgpuGraphics,
-			webgpuCommandList.get(),
-			memoryPool->GetInternal());
 		renderer->SetCommandList(webgpuEffekseerCommandList);
 		return true;
+	}
+
+	// The lists are kept for the lifetime of the context. They own a vertex buffer of several MB, samplers and cached
+	// bind groups, and WebGPU keeps submitted resources alive, so there is no need to wait for the GPU before reusing them.
+	void BeginReusableWebGPUCommandList()
+	{
+		if (webgpuEffekseerCommandList == nullptr)
+		{
+			webgpuReusableCommandList = LLGI::CreateSharedPtr(webgpuGraphics->CreateCommandList(webgpuMemoryPool));
+			auto memoryPool = static_cast<EffekseerRendererLLGI::SingleFrameMemoryPool*>(webgpuEffekseerMemoryPool.Get());
+			webgpuEffekseerCommandList = Effekseer::MakeRefPtr<EffekseerRendererLLGI::CommandList>(
+				webgpuGraphics, webgpuReusableCommandList.get(), memoryPool->GetInternal());
+		}
+
+		webgpuCommandList = webgpuReusableCommandList;
+		auto commandList = static_cast<EffekseerRendererLLGI::CommandList*>(webgpuEffekseerCommandList.Get());
+		commandList->Begin();
 	}
 
 	void ChangeWebGPURenderPassPipelineState(Effekseer::Backend::TextureFormatType colorFormat,
@@ -667,16 +859,13 @@ public:
 		}
 
 		webgpuMemoryPool->NewFrame();
-		// Pool acquisition waits for the GPU via Asyncify. Drawing must stay synchronous
-		// while the caller owns an external render pass, so use a fresh command list.
-		webgpuCommandList = LLGI::CreateSharedPtr(webgpuGraphics->CreateCommandList(webgpuMemoryPool));
 
 		LLGI::Color8 clearColor(0, 0, 0, webgpuPremultipliedAlpha ? 0 : 255);
 		webgpuRenderPass->SetClearColor(clearColor);
 		webgpuRenderPass->SetIsColorCleared(true);
 		webgpuRenderPass->SetIsDepthCleared(true);
 
-		webgpuCommandList->Begin();
+		BeginReusableWebGPUCommandList();
 		webgpuCommandList->BeginRenderPass(webgpuRenderPass);
 		DrawWebGPUBackground();
 		webgpuFrameActive = true;
@@ -692,10 +881,7 @@ public:
 		}
 
 		webgpuMemoryPool->NewFrame();
-		// Pool acquisition waits for the GPU via Asyncify. Drawing must stay synchronous
-		// while the caller owns an external render pass, so use a fresh command list.
-		webgpuCommandList = LLGI::CreateSharedPtr(webgpuGraphics->CreateCommandList(webgpuMemoryPool));
-		webgpuCommandList->Begin();
+		BeginReusableWebGPUCommandList();
 		if (!webgpuCommandList->BeginRenderPassWithPlatformPtr(renderPassEncoder))
 		{
 			webgpuCommandList->End();
@@ -711,7 +897,6 @@ public:
 	void EndWebGPURenderPass()
 	{
 		renderer->SetCommandList(nullptr);
-		webgpuEffekseerCommandList.Reset();
 		if (webgpuRenderPassActive && webgpuCommandList != nullptr)
 		{
 			webgpuCommandList->EndRenderPass();
@@ -722,7 +907,6 @@ public:
 	void EndExternalWebGPURenderPass()
 	{
 		renderer->SetCommandList(nullptr);
-		webgpuEffekseerCommandList.Reset();
 		if (webgpuRenderPassActive && webgpuCommandList != nullptr)
 		{
 			webgpuCommandList->EndRenderPassWithPlatformPtr();
@@ -907,6 +1091,8 @@ public:
 
 #if defined(EFFEKSEER_FOR_WEB_WEBGPU)
 		webgpuEffekseerCommandList.Reset();
+		webgpuCommandList.reset();
+		webgpuReusableCommandList.reset();
 		webgpuEffekseerMemoryPool.Reset();
 		LLGI::SafeRelease(webgpuBackgroundPipeline);
 		LLGI::SafeRelease(webgpuBackgroundTexture);

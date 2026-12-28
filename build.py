@@ -13,7 +13,7 @@ def npm_command():
 
 
 def emcmake_command():
-    return "emcmake.bat" if os.name == "nt" else "emcmake"
+    return "emcmake" if os.name == "nt" else "emcmake"
 
 
 def run(command, cwd=ROOT):
